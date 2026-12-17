@@ -9,6 +9,8 @@ import {
 } from "recharts";
 
 const STORAGE_KEY = "wage-tracker-data-v1";
+const BACKUP_KEY = "wage-tracker-last-backup"; // { at, snapshot }
+const BACKUP_FILENAME = "wage-tracker-backup.json";
 
 /* ============================================================
    THEME — cream base, cherry / bow / gingham cottagecore palette
@@ -376,7 +378,7 @@ const KITCHEN_SHARE_PCT = 50;
 
 // the people you might share a shift with — picked from a dropdown so names stay
 // consistent across estimates. Anyone left unnamed is grouped as "Others".
-const COWORKER_ROSTER = [
+const DEFAULT_COWORKERS = [
   "Keissy", "Zora", "Joe", "Jeyoun", "Ludvig", "Miko", "Jingya", "Tiffany", "Leana",
   "Chiyu", "Jaewoo", "Juae", "Charley", "Binxin", "Abby", "George", "Zhirang", "Woojay",
 ];
@@ -500,6 +502,50 @@ function migrateTips(rawTips) {
     const [month, period] = key.split("|");
     return { id: key, month, period: Number(period), amount };
   });
+}
+
+/* ---------- backup helpers ---------- */
+// local calendar date (not UTC), so "today" flips at midnight where you are
+function localDay(d = new Date()) {
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+}
+
+// iOS doesn't let a web app write files on its own, so this opens the share
+// sheet ("Save to Files") and falls back to a normal download elsewhere.
+// Resolves to false if the user cancelled.
+async function saveBackupFile(data) {
+  const json = JSON.stringify({ app: "wage-tracker", exportedAt: new Date().toISOString(), data }, null, 2);
+  const file = new File([json], BACKUP_FILENAME, { type: "application/json" });
+  if (navigator.canShare && navigator.canShare({ files: [file] })) {
+    try {
+      await navigator.share({ files: [file] });
+      return true;
+    } catch (e) {
+      if (e.name === "AbortError") return false;
+      // any other share failure: fall through to the download
+    }
+  }
+  const url = URL.createObjectURL(file);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = BACKUP_FILENAME;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+  return true;
+}
+
+// accepts a backup file (or the raw stored JSON); throws if it isn't one
+function parseBackup(text) {
+  const parsed = JSON.parse(text);
+  const data = parsed && parsed.app === "wage-tracker" ? parsed.data : parsed;
+  if (!data || !Array.isArray(data.workDays)) throw new Error("not a backup");
+  return data;
+}
+
+function hasRecords(data) {
+  return ["workDays", "tips", "tipEstimates", "futureShifts"].some((k) => data[k] && data[k].length);
 }
 
 /* ============================================================
@@ -761,6 +807,9 @@ export default function App() {
   const [afterTaxHeffingsloon, setAfterTaxHeffingsloon] = useState({}); // { "2026-07": 1334.87 } — heffingsloon minus loonheffing, from the real payslip
   const [tipPeriodRanges, setTipPeriodRanges] = useState({});
   const [tipEstimates, setTipEstimates] = useState([]);
+  const [coworkers, setCoworkers] = useState(DEFAULT_COWORKERS);
+  const [lastBackup, setLastBackup] = useState(null);
+  const [restoreCount, setRestoreCount] = useState(0);
   const [tab, setTab] = useState("dashboard");
   const [showAddWork, setShowAddWork] = useState(false);
   const [showTipCalc, setShowTipCalc] = useState(false);
@@ -770,26 +819,37 @@ export default function App() {
   const [statsSub, setStatsSub] = useState("calendar");
   const [saveError, setSaveError] = useState(false);
 
+  // shared by the initial load and "restore from backup"
+  function applyData(parsed) {
+    setSettings(migrateSettings(parsed.settings));
+    // Strip cached gross/net/rate from old rows; pay is now always
+    // derived live from settings, so old logs update automatically.
+    setWorkDays((parsed.workDays || []).map(migrateWorkDay));
+    setTips(migrateTips(parsed.tips));
+    setFutureShifts(parsed.futureShifts || []);
+    setTipPeriodRanges(parsed.tipPeriodRanges || {});
+    setTipEstimates(parsed.tipEstimates || []);
+    setMonthlyGoals(parsed.monthlyGoals || {});
+    setAfterTaxHeffingsloon(parsed.afterTaxHeffingsloon || {});
+    setCoworkers(Array.isArray(parsed.coworkers) ? parsed.coworkers : DEFAULT_COWORKERS);
+  }
+
   useEffect(() => {
     (async () => {
       try {
         const res = await window.storage.get(STORAGE_KEY, false);
-        if (res && res.value) {
-          const parsed = JSON.parse(res.value);
-          setSettings(migrateSettings(parsed.settings));
-          // Strip cached gross/net/rate from old rows; pay is now always
-          // derived live from settings, so old logs update automatically.
-          setWorkDays((parsed.workDays || []).map(migrateWorkDay));
-          setTips(migrateTips(parsed.tips));
-          setFutureShifts(parsed.futureShifts || []);
-          setTipPeriodRanges(parsed.tipPeriodRanges || {});
-          setTipEstimates(parsed.tipEstimates || []);
-          setMonthlyGoals(parsed.monthlyGoals || {});
-          setAfterTaxHeffingsloon(parsed.afterTaxHeffingsloon || {});
-        }
+        if (res && res.value) applyData(JSON.parse(res.value));
       } catch (e) {
         // no existing data yet
       }
+      try {
+        const res = await window.storage.get(BACKUP_KEY, false);
+        if (res && res.value) setLastBackup(JSON.parse(res.value));
+      } catch (e) {
+        // never backed up
+      }
+      // ask the browser not to evict our data (best effort)
+      navigator.storage?.persist?.().catch(() => {});
       setLoaded(true);
     })();
   }, []);
@@ -805,6 +865,7 @@ export default function App() {
         afterTaxHeffingsloon: next.afterTaxHeffingsloon ?? afterTaxHeffingsloon,
         tipPeriodRanges: next.tipPeriodRanges ?? tipPeriodRanges,
         tipEstimates: next.tipEstimates ?? tipEstimates,
+        coworkers: next.coworkers ?? coworkers,
       };
       const result = await window.storage.set(STORAGE_KEY, JSON.stringify(payload), false);
       if (!result) setSaveError(true);
@@ -825,6 +886,58 @@ export default function App() {
     const next = tipEstimates.filter((e) => e.id !== id);
     setTipEstimates(next);
     persist({ tipEstimates: next });
+  }
+
+  function saveCoworkers(next) {
+    setCoworkers(next);
+    persist({ coworkers: next });
+  }
+
+  const currentData = {
+    settings, workDays, tips, futureShifts, monthlyGoals,
+    afterTaxHeffingsloon, tipPeriodRanges, tipEstimates, coworkers,
+  };
+  const snapshot = JSON.stringify(currentData);
+  // remind at most once a day, and only when something changed
+  const backupDue =
+    hasRecords(currentData) &&
+    (!lastBackup || (lastBackup.snapshot !== snapshot && localDay(new Date(lastBackup.at)) !== localDay()));
+
+  async function backupNow() {
+    if (!hasRecords(currentData)) {
+      window.alert("Nothing to back up yet. (Your old backup file is left untouched.)");
+      return;
+    }
+    if (!(await saveBackupFile(currentData))) return;
+    const record = { at: new Date().toISOString(), snapshot };
+    setLastBackup(record);
+    window.storage.set(BACKUP_KEY, JSON.stringify(record), false);
+  }
+  async function restoreBackup(file) {
+    let data;
+    try {
+      data = parseBackup(await file.text());
+    } catch (e) {
+      window.alert("That file isn't a Wage Tracker backup.");
+      return;
+    }
+    const ok = window.confirm(
+      `Replace everything in the app with this backup (${data.workDays.length} work days)? Current records will be overwritten.`
+    );
+    if (!ok) return;
+    applyData(data);
+    setRestoreCount((n) => n + 1);
+    persist({
+      settings: migrateSettings(data.settings),
+      workDays: data.workDays.map(migrateWorkDay),
+      tips: migrateTips(data.tips),
+      futureShifts: data.futureShifts || [],
+      tipPeriodRanges: data.tipPeriodRanges || {},
+      tipEstimates: data.tipEstimates || [],
+      monthlyGoals: data.monthlyGoals || {},
+      afterTaxHeffingsloon: data.afterTaxHeffingsloon || {},
+      coworkers: Array.isArray(data.coworkers) ? data.coworkers : DEFAULT_COWORKERS,
+    });
   }
 
   function addWorkDay(entry) {
@@ -981,6 +1094,16 @@ export default function App() {
           </div>
         )}
 
+        {backupDue && (
+          <button
+            onClick={backupNow}
+            className="w-full mb-3 text-xs font-bold rounded-2xl px-3 py-2"
+            style={{ color: C.honeyText, background: C.card, border: `2px solid ${C.honey}` }}
+          >
+            💾 You have changes that aren't backed up. Tap to save today's backup
+          </button>
+        )}
+
         {tab === "dashboard" && (
           <Dashboard
             months={months}
@@ -1062,7 +1185,12 @@ export default function App() {
           />
         )}
 
-        {tab === "settings" && <SettingsPage settings={settings} onSave={saveSettings} />}
+        {tab === "settings" && (
+          <>
+            <BackupCard lastBackup={lastBackup} onBackup={backupNow} onRestore={restoreBackup} />
+            <SettingsPage key={restoreCount} settings={settings} onSave={saveSettings} />
+          </>
+        )}
       </div>
 
       <BottomNav tab={tab} setTab={setTab} />
@@ -1082,6 +1210,8 @@ export default function App() {
       {showTipCalc && (
         <TipCalculatorModal
           initial={editingEstimate}
+          coworkers={coworkers}
+          onChangeCoworkers={saveCoworkers}
           onClose={() => {
             setShowTipCalc(false);
             setEditingEstimate(null);
@@ -1710,7 +1840,7 @@ function TipPeriodCard({ month, period, range, amount, onUpsert, onRangeChange }
   );
 }
 
-function TipCalculatorModal({ onClose, onSave, initial }) {
+function TipCalculatorModal({ onClose, onSave, initial, coworkers, onChangeCoworkers }) {
   const isEditing = !!initial;
   const [date, setDate] = useState(initial?.date || todayStr());
   const [myStart, setMyStart] = useState(initial?.myStart || "17:00");
@@ -1726,7 +1856,23 @@ function TipCalculatorModal({ onClose, onSave, initial }) {
 
   // names already on today's shift shouldn't show up in the dropdown twice
   const takenNames = new Set(colleagues.map((c) => (c.name || "").trim()).filter(Boolean));
-  const availableNames = COWORKER_ROSTER.filter((n) => !takenNames.has(n));
+  const availableNames = coworkers.filter((n) => !takenNames.has(n));
+
+  const [managing, setManaging] = useState(false);
+  const [rosterInput, setRosterInput] = useState("");
+
+  function addToRoster() {
+    const name = rosterInput.trim();
+    const reserved = [ME_NAME, OTHERS_NAME, ...coworkers].map((n) => n.toLowerCase());
+    if (!name || reserved.includes(name.toLowerCase())) return;
+    onChangeCoworkers([...coworkers, name]);
+    setRosterInput("");
+  }
+  // saved estimates keep the name; it just leaves the dropdown
+  function removeFromRoster(name) {
+    onChangeCoworkers(coworkers.filter((n) => n !== name));
+    if (newColName === name) setNewColName("");
+  }
 
   function addColleague() {
     if (!newColStart || !newColEnd) return;
@@ -1798,7 +1944,8 @@ function TipCalculatorModal({ onClose, onSave, initial }) {
                     }}
                   >
                     <option value="">{OTHERS_NAME}</option>
-                    {COWORKER_ROSTER.filter((n) => n === name || !takenNames.has(n)).map((n) => (
+                    {name && !coworkers.includes(name) && <option value={name}>{name}</option>}
+                    {coworkers.filter((n) => n === name || !takenNames.has(n)).map((n) => (
                       <option key={n} value={n}>{n}</option>
                     ))}
                   </StyledSelect>
@@ -1854,6 +2001,47 @@ function TipCalculatorModal({ onClose, onSave, initial }) {
         <PillButton onClick={addColleague} bg={C.blue} bgDeep={C.blueDeep} className="py-2 w-full">
           <Plus size={15} /> Add Coworker
         </PillButton>
+
+        <button
+          type="button"
+          onClick={() => setManaging((v) => !v)}
+          className="w-full flex items-center justify-center gap-1 mt-3 text-[11px] font-bold"
+          style={{ color: C.blueText }}
+          aria-expanded={managing}
+        >
+          <Users size={12} /> Edit coworker list
+          <ChevronDown size={12} style={{ transform: managing ? "rotate(180deg)" : "none" }} />
+        </button>
+        {managing && (
+          <div className="mt-2 pt-2" style={{ borderTop: `1.5px solid ${C.line}` }}>
+            <div className="flex flex-wrap gap-1.5 mb-2">
+              {coworkers.map((n) => (
+                <span
+                  key={n}
+                  className="flex items-center gap-1 rounded-full pl-2.5 pr-1 py-0.5 text-[11px] font-bold"
+                  style={{ background: C.card, border: `1.5px solid ${C.line}`, color: colorForName(n) }}
+                >
+                  {n}
+                  <button type="button" onClick={() => removeFromRoster(n)} aria-label={`Remove ${n}`} className="p-1">
+                    <X size={11} style={{ color: C.inkSoft }} />
+                  </button>
+                </span>
+              ))}
+            </div>
+            <div className="flex gap-2">
+              <StyledInput
+                value={rosterInput}
+                placeholder="New name"
+                onChange={(e) => setRosterInput(e.target.value)}
+                onKeyDown={(e) => e.key === "Enter" && addToRoster()}
+                style={{ fontSize: "16px" }}
+              />
+              <PillButton onClick={addToRoster} bg={C.blue} bgDeep={C.blueDeep} className="px-4 py-2">
+                Add
+              </PillButton>
+            </div>
+          </div>
+        )}
       </div>
 
       <div className="grid grid-cols-2 gap-2 mb-3">
@@ -2267,6 +2455,41 @@ function PredictionPage({ settings, summary, workDays, selectedMonth, futureShif
         </p>
       </Card>
     </div>
+  );
+}
+
+/* ---------- Backup ---------- */
+function BackupCard({ lastBackup, onBackup, onRestore }) {
+  return (
+    <Card className="mb-4" accent={C.honey}>
+      <SectionTitle icon={SettingsIcon} color={C.honeyText}>Backup</SectionTitle>
+      <p className="text-xs mb-1" style={{ color: C.inkSoft }}>
+        Your records live only on this phone. Save a backup to Files → iCloud Drive and choose
+        "Replace" to keep one up-to-date file.
+      </p>
+      <p className="text-xs font-bold mb-3" style={{ color: C.ink }}>
+        Last backup: {lastBackup ? new Date(lastBackup.at).toLocaleString("en-GB") : "never"}
+      </p>
+      <PillButton onClick={onBackup} bg={C.honey} bgDeep={C.honeyDeep} text={C.ink} className="w-full py-2 mb-3">
+        💾 Back up now
+      </PillButton>
+      <label
+        className="block text-center text-sm font-extrabold rounded-2xl py-2 cursor-pointer"
+        style={{ background: C.cardAlt, color: C.ink, border: `2px solid ${C.line}`, fontFamily: FONT_DISPLAY }}
+      >
+        Restore from backup file
+        <input
+          type="file"
+          accept=".json,application/json"
+          className="hidden"
+          onChange={(e) => {
+            const file = e.target.files?.[0];
+            e.target.value = ""; // allow picking the same file again
+            if (file) onRestore(file);
+          }}
+        />
+      </label>
+    </Card>
   );
 }
 
